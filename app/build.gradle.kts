@@ -194,7 +194,7 @@ android {
         }
 
         getByName("debug") {
-            // debugging setup
+            applicationIdSuffix = ".obd" // permite instalar ao lado do app original
         }
     }
 
