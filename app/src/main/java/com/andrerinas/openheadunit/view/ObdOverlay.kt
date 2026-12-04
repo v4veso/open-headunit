@@ -1,7 +1,11 @@
 package com.andrerinas.openheadunit.view
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.SurfaceTexture
 import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.Typeface
@@ -12,11 +16,16 @@ import android.os.Looper
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.Surface
+import android.view.TextureView
 import android.view.View
 import android.view.ViewConfiguration
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.appcompat.content.res.AppCompatResources
+import com.andrerinas.openheadunit.R
 import com.andrerinas.openheadunit.utils.AppLog
 import kotlin.math.abs
 import kotlin.math.max
@@ -77,9 +86,10 @@ class DemoObdDataSource : ObdDataSource {
 /**
  * The car panel drawn over the projection, like a mask over the media card of Android Auto.
  *
- * A small "OBD" button opens and closes the panel. A long press on the button enters edit mode:
- * then the button and the panel can be dragged, the corner of the panel resizes it, and a tap
- * on the button saves and leaves edit mode. Positions are kept as fractions of the screen, so
+ * A bar of two square buttons sits near the clock: "OBD" opens the car panel, the webcam icon
+ * opens the USB camera panel (a reversing camera or digital rear-view mirror on an OTG adapter).
+ * A long press on either button enters edit mode: then the bar and the open panels can be
+ * dragged, their corners resize them, and a tap on a button saves and leaves edit mode. Positions are kept as fractions of the screen, so
  * they survive rotation and resolution changes.
  *
  * Touches on the button and the open panel stay here and never reach Android Auto; everywhere
@@ -92,48 +102,70 @@ class ObdOverlay(
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
+    private val activity = context as? Activity
     private var container: FrameLayout? = null
+    private var bar: LinearLayout? = null
     private var button: TextView? = null
+    private var cameraButton: FrameLayout? = null
     private var panel: FrameLayout? = null
     private var editBar: TextView? = null
     private var resizeHandle: TextView? = null
+
+    private var cameraPanel: FrameLayout? = null
+    private var cameraView: TextureView? = null
+    private var cameraStatus: TextView? = null
+    private var cameraHandle: TextView? = null
+    private var cameraSurface: Surface? = null
+    private var camera: UsbCameraController? = null
     private var demoChip: TextView? = null
     private val tiles = ArrayList<Tile>()
     private var coolantTile: Tile? = null
 
     private var panelOpen = prefs.getBoolean(KEY_OPEN, false)
+    // The camera always starts closed: opening it asks for USB access, which should be the driver's choice.
+    private var cameraOpen = false
     private var editing = false
     private var visible = true
     private var alert = false
     private var density = 1f
 
     // Geometry as fractions of the container.
-    private var buttonX = prefs.getFloat(KEY_BUTTON_X, 0.80f)
+    private var buttonX = prefs.getFloat(KEY_BUTTON_X, 0.74f)
     private var buttonY = prefs.getFloat(KEY_BUTTON_Y, 0.885f)
     private var panelX = prefs.getFloat(KEY_PANEL_X, 0.625f)
     private var panelY = prefs.getFloat(KEY_PANEL_Y, 0.03f)
     private var panelW = prefs.getFloat(KEY_PANEL_W, 0.355f)
     private var panelH = prefs.getFloat(KEY_PANEL_H, 0.80f)
+    // A floating window a little smaller than the screen, so Android Auto still shows around it.
+    private var camX = prefs.getFloat(KEY_CAM_X, 0.08f)
+    private var camY = prefs.getFloat(KEY_CAM_Y, 0.06f)
+    private var camW = prefs.getFloat(KEY_CAM_W, 0.84f)
+    private var camH = prefs.getFloat(KEY_CAM_H, 0.76f)
 
     private val layoutListener = View.OnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
         if (r - l != oldR - oldL || b - t != oldB - oldT) applyGeometry()
     }
 
-    val isAttached: Boolean get() = button != null
+    val isAttached: Boolean get() = bar != null
 
     fun attachTo(target: FrameLayout) {
-        if (button != null) return
+        if (bar != null) return
         container = target
         density = target.resources.displayMetrics.density
         val ctx = target.context
 
         val panelView = buildPanel(ctx)
-        val buttonView = buildButton(ctx)
+        val camView = buildCameraPanel(ctx)
+        val barView = buildBar(ctx)
         panel = panelView
-        button = buttonView
+        cameraPanel = camView
+        bar = barView
 
         target.addView(panelView, FrameLayout.LayoutParams(1, 1, Gravity.TOP or Gravity.START))
-        target.addView(buttonView, FrameLayout.LayoutParams(dp(BUTTON_DP), dp(BUTTON_DP), Gravity.TOP or Gravity.START))
+        target.addView(camView, FrameLayout.LayoutParams(1, 1, Gravity.TOP or Gravity.START))
+        target.addView(barView, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, dp(BUTTON_DP), Gravity.TOP or Gravity.START
+        ))
         target.addOnLayoutChangeListener(layoutListener)
         applyGeometry()
         refreshVisibility()
@@ -145,7 +177,8 @@ class ObdOverlay(
     /** Below API 21 nothing elevates these views, so re-lift them after anything is added over them. */
     fun bringToFront() {
         panel?.bringToFront()
-        button?.bringToFront()
+        cameraPanel?.bringToFront()
+        bar?.bringToFront()
     }
 
     fun setVisible(show: Boolean) {
@@ -155,30 +188,199 @@ class ObdOverlay(
 
     fun release() {
         source.stop()
+        stopCamera()
         container?.removeOnLayoutChangeListener(layoutListener)
         container?.removeView(panel)
-        container?.removeView(button)
+        container?.removeView(cameraPanel)
+        container?.removeView(bar)
         panel = null
+        cameraPanel = null
+        bar = null
         button = null
+        cameraButton = null
         container = null
     }
 
     // ---- Building the views ----
 
-    private fun buildButton(ctx: Context): TextView = TextView(ctx).apply {
-        text = "OBD"
-        gravity = Gravity.CENTER
-        setTextColor(Color.WHITE)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-        setTypeface(null, Typeface.BOLD)
-        background = roundRect(COLOR_BUTTON, dp(BUTTON_DP) / 2f)
-        lift(this, 95f)
-        setOnTouchListener(DragTouch(
-            onTap = { onButtonTap() },
-            onLongPress = { setEditing(!editing) },
-            onDrag = { dx, dy -> moveButton(dx, dy) },
+    /** The two square buttons, side by side. Either one drags the whole bar in edit mode. */
+    private fun buildBar(ctx: Context): LinearLayout {
+        val row = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+        lift(row, 95f)
+
+        val obd = TextView(ctx).apply {
+            text = "OBD"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(null, Typeface.BOLD)
+            background = roundRect(COLOR_BUTTON, dp(BUTTON_RADIUS_DP).toFloat())
+            setOnTouchListener(DragTouch(
+                onTap = { onButtonTap() },
+                onLongPress = { setEditing(!editing) },
+                onDrag = { dx, dy -> moveButton(dx, dy) },
+                dragAllowed = { editing }
+            ))
+        }
+        button = obd
+        row.addView(obd, LinearLayout.LayoutParams(dp(BUTTON_DP), dp(BUTTON_DP)))
+
+        val cam = FrameLayout(ctx).apply {
+            background = roundRect(COLOR_BUTTON, dp(BUTTON_RADIUS_DP).toFloat())
+            addView(ImageView(ctx).apply {
+                setImageDrawable(AppCompatResources.getDrawable(ctx, R.drawable.ic_obd_webcam))
+                scaleType = ImageView.ScaleType.FIT_CENTER
+            }, FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
+            setOnTouchListener(DragTouch(
+                onTap = { onCameraTap() },
+                onLongPress = { setEditing(!editing) },
+                onDrag = { dx, dy -> moveButton(dx, dy) },
+                dragAllowed = { editing }
+            ))
+        }
+        cameraButton = cam
+        row.addView(cam, LinearLayout.LayoutParams(dp(BUTTON_DP), dp(BUTTON_DP)).apply {
+            leftMargin = dp(BUTTON_GAP_DP)
+        })
+        return row
+    }
+
+    /** The USB camera picture, with a status line while there is no picture yet. */
+    private fun buildCameraPanel(ctx: Context): FrameLayout {
+        val root = FrameLayout(ctx)
+        root.background = roundRect(Color.BLACK, dp(CAMERA_RADIUS_DP).toFloat()).apply {
+            setStroke(dp(2), COLOR_ACCENT)
+        }
+        root.setPadding(dp(2), dp(2), dp(2), dp(2))
+        lift(root, 91f)
+        // Rounded corners for the picture too: clip the window to its rounded background.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) root.clipToOutline = true
+
+        val texture = TextureView(ctx).apply {
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                    cameraSurface = Surface(st)
+                    if (cameraOpen) startCamera()
+                }
+
+                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
+
+                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                    stopCamera()
+                    cameraSurface?.release()
+                    cameraSurface = null
+                    return true
+                }
+
+                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+            }
+        }
+        cameraView = texture
+        root.addView(texture, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+
+        val status = TextView(ctx).apply {
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            text = "Conecte a câmera USB pelo adaptador OTG."
+        }
+        cameraStatus = status
+        root.addView(status, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+
+        val handle = TextView(ctx).apply {
+            text = "⤡"
+            gravity = Gravity.CENTER
+            setTextColor(Color.BLACK)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            background = roundRect(COLOR_ACCENT, dp(20).toFloat())
+            visibility = View.GONE
+            setOnTouchListener(DragTouch(
+                onTap = {},
+                onLongPress = {},
+                onDrag = { dx, dy -> resizeCamera(dx, dy) },
+                dragAllowed = { editing }
+            ))
+        }
+        cameraHandle = handle
+        root.addView(handle, FrameLayout.LayoutParams(dp(40), dp(40), Gravity.BOTTOM or Gravity.END))
+
+        val close = TextView(ctx).apply {
+            text = "✕"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            background = roundRect(Color.parseColor("#99000000"), dp(18).toFloat())
+            setOnTouchListener(DragTouch(
+                onTap = { if (cameraOpen) onCameraTap() },
+                onLongPress = {},
+                onDrag = { _, _ -> },
+                dragAllowed = { false }
+            ))
+        }
+        root.addView(close, FrameLayout.LayoutParams(dp(36), dp(36), Gravity.TOP or Gravity.END).apply {
+            setMargins(0, dp(8), dp(8), 0)
+        })
+
+        root.setOnTouchListener(DragTouch(
+            onTap = {},
+            onLongPress = { setEditing(true) },
+            onDrag = { dx, dy -> moveCamera(dx, dy) },
             dragAllowed = { editing }
         ))
+        return root
+    }
+
+    // ---- USB camera ----
+
+    private fun onCameraTap() {
+        if (editing) {
+            setEditing(false)
+            return
+        }
+        cameraOpen = !cameraOpen
+        if (cameraOpen) startCamera() else stopCamera()
+        refreshVisibility()
+    }
+
+    private fun startCamera() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) {
+            setCameraStatus("A câmera USB precisa de Android 5.0 ou mais novo.")
+            return
+        }
+        // Android 9+ hands a USB camera only to an app that holds the camera permission.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val granted = activity?.checkSelfPermission(Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                setCameraStatus("Permita o acesso à câmera e toque no botão de novo.")
+                activity?.requestPermissions(arrayOf(Manifest.permission.CAMERA), CAMERA_PERMISSION_REQUEST)
+                cameraOpen = false
+                refreshVisibility()
+                return
+            }
+        }
+        val target = cameraSurface ?: return // started again once the view has its surface
+        val controller = camera ?: UsbCameraController(container?.context ?: return) { setCameraStatus(it) }
+        camera = controller
+        controller.start(target)
+    }
+
+    private fun stopCamera() {
+        camera?.stop()
+        camera = null
+        setCameraStatus("Conecte a câmera USB pelo adaptador OTG.")
+    }
+
+    private fun setCameraStatus(text: String?) {
+        val status = cameraStatus ?: return
+        status.text = text ?: ""
+        status.visibility = if (text == null) View.GONE else View.VISIBLE
+        status.setBackgroundColor(if (text == null) Color.TRANSPARENT else Color.parseColor("#CC000000"))
     }
 
     private fun buildPanel(ctx: Context): FrameLayout {
@@ -237,7 +439,7 @@ class ObdOverlay(
 
         // Edit mode helpers: a hint bar and a resize corner.
         val bar = TextView(ctx).apply {
-            text = "Arraste para mover • canto ⤡ para redimensionar • toque em OBD para salvar"
+            text = "Arraste para mover • canto ⤡ para redimensionar • toque num botão para salvar"
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             gravity = Gravity.CENTER
@@ -333,7 +535,7 @@ class ObdOverlay(
             alert = hot
             coolantTile?.setAlert(hot)
             // The button turns red too, so the alert is seen even with the panel closed.
-            button?.background = roundRect(if (hot) COLOR_ALERT else COLOR_BUTTON, dp(BUTTON_DP) / 2f)
+            button?.background = roundRect(if (hot) COLOR_ALERT else COLOR_BUTTON, dp(BUTTON_RADIUS_DP).toFloat())
             if (hot) AppLog.w("ObdOverlay: engine temperature ${r.coolantC} C")
         }
     }
@@ -366,6 +568,7 @@ class ObdOverlay(
         if (on) panelOpen = true
         editBar?.visibility = if (on) View.VISIBLE else View.GONE
         resizeHandle?.visibility = if (on) View.VISIBLE else View.GONE
+        cameraHandle?.visibility = if (on) View.VISIBLE else View.GONE
         panel?.background = if (on) {
             roundRect(COLOR_PANEL, dp(18).toFloat()).apply {
                 setStroke(dp(2), COLOR_ACCENT, dp(8).toFloat(), dp(6).toFloat())
@@ -378,8 +581,13 @@ class ObdOverlay(
     }
 
     private fun refreshVisibility() {
-        button?.visibility = if (visible) View.VISIBLE else View.GONE
+        bar?.visibility = if (visible) View.VISIBLE else View.GONE
         panel?.visibility = if (visible && panelOpen) View.VISIBLE else View.GONE
+        cameraPanel?.visibility = if (visible && cameraOpen) View.VISIBLE else View.GONE
+        // The camera button lights up while the camera is on.
+        cameraButton?.background = roundRect(
+            if (cameraOpen) COLOR_BUTTON_ON else COLOR_BUTTON, dp(BUTTON_RADIUS_DP).toFloat()
+        )
     }
 
     private fun moveButton(dx: Float, dy: Float) {
@@ -395,6 +603,22 @@ class ObdOverlay(
         if (c.width == 0 || c.height == 0) return
         panelX += dx / c.width
         panelY += dy / c.height
+        applyGeometry()
+    }
+
+    private fun moveCamera(dx: Float, dy: Float) {
+        val c = container ?: return
+        if (c.width == 0 || c.height == 0) return
+        camX += dx / c.width
+        camY += dy / c.height
+        applyGeometry()
+    }
+
+    private fun resizeCamera(dx: Float, dy: Float) {
+        val c = container ?: return
+        if (c.width == 0 || c.height == 0) return
+        camW = (camW + dx / c.width).coerceIn(MIN_PANEL_W, 1f)
+        camH = (camH + dy / c.height).coerceIn(MIN_PANEL_H, 1f)
         applyGeometry()
     }
 
@@ -426,12 +650,26 @@ class ObdOverlay(
             p.layoutParams = lp
         }
 
-        val size = dp(BUTTON_DP)
-        val maxX = max(0f, (cw - size).toFloat() / cw)
-        val maxY = max(0f, (ch - size).toFloat() / ch)
+        camW = camW.coerceIn(MIN_PANEL_W, 1f)
+        camH = camH.coerceIn(MIN_PANEL_H, 1f)
+        camX = camX.coerceIn(0f, 1f - camW)
+        camY = camY.coerceIn(0f, 1f - camH)
+        cameraPanel?.let { p ->
+            val lp = p.layoutParams as FrameLayout.LayoutParams
+            lp.width = (camW * cw).toInt()
+            lp.height = (camH * ch).toInt()
+            lp.leftMargin = (camX * cw).toInt()
+            lp.topMargin = (camY * ch).toInt()
+            p.layoutParams = lp
+        }
+
+        val barW = dp(BUTTON_DP * 2 + BUTTON_GAP_DP)
+        val barH = dp(BUTTON_DP)
+        val maxX = max(0f, (cw - barW).toFloat() / cw)
+        val maxY = max(0f, (ch - barH).toFloat() / ch)
         buttonX = buttonX.coerceIn(0f, maxX)
         buttonY = buttonY.coerceIn(0f, maxY)
-        button?.let { b ->
+        bar?.let { b ->
             val lp = b.layoutParams as FrameLayout.LayoutParams
             lp.leftMargin = (buttonX * cw).toInt()
             lp.topMargin = (buttonY * ch).toInt()
@@ -447,6 +685,10 @@ class ObdOverlay(
             .putFloat(KEY_PANEL_Y, panelY)
             .putFloat(KEY_PANEL_W, panelW)
             .putFloat(KEY_PANEL_H, panelH)
+            .putFloat(KEY_CAM_X, camX)
+            .putFloat(KEY_CAM_Y, camY)
+            .putFloat(KEY_CAM_W, camW)
+            .putFloat(KEY_CAM_H, camH)
             .putBoolean(KEY_OPEN, panelOpen)
             .apply()
         AppLog.i("ObdOverlay: layout saved")
@@ -525,8 +767,16 @@ class ObdOverlay(
         private const val KEY_PANEL_Y = "panel_y"
         private const val KEY_PANEL_W = "panel_w"
         private const val KEY_PANEL_H = "panel_h"
+        private const val KEY_CAM_X = "cam_x"
+        private const val KEY_CAM_Y = "cam_y"
+        private const val KEY_CAM_W = "cam_w"
+        private const val KEY_CAM_H = "cam_h"
+        const val CAMERA_PERMISSION_REQUEST = 4711
 
         private const val BUTTON_DP = 48
+        private const val BUTTON_GAP_DP = 8
+        private const val BUTTON_RADIUS_DP = 10
+        private const val CAMERA_RADIUS_DP = 20
         private const val MIN_PANEL_W = 0.15f
         private const val MIN_PANEL_H = 0.25f
         const val ALERT_COOLANT_C = 105
@@ -534,6 +784,7 @@ class ObdOverlay(
         private val COLOR_PANEL = Color.parseColor("#F2141218")
         private val COLOR_TILE = Color.parseColor("#26FFFFFF")
         private val COLOR_BUTTON = Color.parseColor("#CC2A2438")
+        private val COLOR_BUTTON_ON = Color.parseColor("#E65B4A9E")
         private val COLOR_ACCENT = Color.parseColor("#A78BFA")
         private val COLOR_LABEL = Color.parseColor("#B3FFFFFF")
         private val COLOR_ALERT = Color.parseColor("#E6DC2626")
