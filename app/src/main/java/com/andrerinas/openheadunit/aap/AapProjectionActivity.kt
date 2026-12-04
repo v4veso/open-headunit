@@ -86,6 +86,7 @@ import com.andrerinas.openheadunit.utils.Settings
 import com.andrerinas.openheadunit.utils.ToastUtils
 import com.andrerinas.openheadunit.utils.TsMainUiAudioChannel
 import com.andrerinas.openheadunit.view.OverlayTouchView
+import com.andrerinas.openheadunit.view.ObdOverlay
 import com.andrerinas.openheadunit.view.PerformanceOverlay
 import com.andrerinas.openheadunit.view.NightProjectionOverlay
 import com.andrerinas.openheadunit.utils.HeadUnitScreenConfig
@@ -227,6 +228,8 @@ class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks, Vide
     private val performanceOverlay by lazy {
         PerformanceOverlay(settings) { videoDecoder.lastFrameRenderedMs }
     }
+    // OBD2 car panel drawn over the projection (demo data until the adapter is wired in).
+    private val obdOverlay by lazy { ObdOverlay(this) }
 
     private var isOrientationReceiverRegistered = false
     private var isNightModeReceiverRegistered = false
@@ -1185,6 +1188,7 @@ class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks, Vide
         if (settings.showPerformanceOverlay) {
             attachPerformanceOverlay()
         }
+        obdOverlay.attachTo(findViewById(R.id.container))
 
         videoDecoder.dimensionsListener = this
         lifecycleScope.launch {
@@ -1397,6 +1401,7 @@ class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks, Vide
         // Ensure loading overlay is on top of everything
         loadingOverlay?.bringToFront()
         performanceOverlay.bringToFront()
+        obdOverlay.bringToFront()
 
         // Set up custom loading screen if configured
         setupCustomLoadingScreen()
@@ -2410,9 +2415,11 @@ class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks, Vide
             findViewById<View>(R.id.loading_overlay)?.visibility = View.GONE
             stopCustomLoadingMedia()
             performanceOverlay.setVisible(false)
+            obdOverlay.setVisible(false)
         } else {
             // Restore UI if needed
             performanceOverlay.setVisible(settings.showPerformanceOverlay)
+            obdOverlay.setVisible(true)
             setFullscreen()
         }
     }
@@ -3251,6 +3258,7 @@ class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks, Vide
         // stopCustomLoadingMedia releases both.
         stopCustomLoadingMedia()
         performanceOverlay.release()
+        obdOverlay.release()
         AppLog.i("AapProjectionActivity.onDestroy called. isFinishing=$isFinishing")
         App.isPiPActive = false
         // On a singleTask relaunch the new instance's onCreate runs before this old instance's
@@ -3432,6 +3440,7 @@ class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks, Vide
         projectionView.addCallback(this)
         placeDimmer()
         performanceOverlay.bringToFront()
+        obdOverlay.bringToFront()
         nightOverlay?.takeIf { it.visibility == View.VISIBLE }?.bringToFront()
     }
 
