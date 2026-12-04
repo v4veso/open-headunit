@@ -199,6 +199,11 @@ android {
     }
 
     packaging {
+        // The UVC camera library ships its own libusb1.0.so; the app's copy (same public API)
+        // is kept so the Android Auto USB path is unchanged.
+        jniLibs {
+            pickFirsts += "**/libusb1.0.so"
+        }
         resources {
             excludes += "META-INF/DEPENDENCIES"
             excludes += "META-INF/LICENSE"
@@ -320,6 +325,12 @@ dependencies {
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
     implementation("com.github.topjohnwu.libsu:core:6.0.0")
+
+    // USB (UVC) camera over OTG, for the reversing camera window of the OBD overlay. Its own
+    // androidx.core is newer than minSdk 16 allows, so the app's version is kept.
+    implementation("com.herohan:UVCAndroid:1.0.12") {
+        exclude(group = "androidx.core")
+    }
 }
 
 // Robolectric installs Conscrypt's OpenSSL provider, which needs the desktop JNI library. The app
