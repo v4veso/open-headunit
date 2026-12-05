@@ -95,10 +95,9 @@ class DemoObdDataSource : ObdDataSource {
  * Touches on the button and the open panel stay here and never reach Android Auto; everywhere
  * else Android Auto keeps working as before.
  */
-class ObdOverlay(
-    context: Context,
-    private val source: ObdDataSource = DemoObdDataSource()
-) {
+class ObdOverlay(context: Context) {
+    // Real adapter when one is paired, demo numbers otherwise. Picked again when the panel opens.
+    private var source: ObdDataSource = DemoObdDataSource()
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
@@ -116,7 +115,11 @@ class ObdOverlay(
     private var cameraStatus: TextView? = null
     private var cameraHandle: TextView? = null
     private var cameraSurface: Surface? = null
+    private var cameraTexture: SurfaceTexture? = null
     private var camera: UsbCameraController? = null
+    private var internalCamera: Any? = null // InternalCameraController, API 21+ only
+    private var cameraChoice = prefs.getString(KEY_CAM_SOURCE, CAM_USB) ?: CAM_USB
+    private val cameraChips = ArrayList<Pair<String, TextView>>()
     private var demoChip: TextView? = null
     private val tiles = ArrayList<Tile>()
     private var coolantTile: Tile? = null
@@ -170,7 +173,7 @@ class ObdOverlay(
         applyGeometry()
         refreshVisibility()
 
-        source.start { reading -> show(reading) }
+        startSource()
         AppLog.i("ObdOverlay: attached (demo=${source.isDemo})")
     }
 
@@ -259,6 +262,7 @@ class ObdOverlay(
         val texture = TextureView(ctx).apply {
             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                 override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                    cameraTexture = st
                     cameraSurface = Surface(st)
                     if (cameraOpen) startCamera()
                 }
@@ -269,6 +273,7 @@ class ObdOverlay(
                     stopCamera()
                     cameraSurface?.release()
                     cameraSurface = null
+                    cameraTexture = null
                     return true
                 }
 
@@ -291,6 +296,40 @@ class ObdOverlay(
         root.addView(status, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
         ))
+
+        // Camera selector: USB plus every camera the tablet has.
+        val options = ArrayList<Pair<String, String>>()
+        options.add(CAM_USB to "USB")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            options.addAll(InternalCameraController.list(ctx))
+        }
+        if (options.none { it.first == cameraChoice }) cameraChoice = CAM_USB
+        val chips = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+        cameraChips.clear()
+        for ((id, label) in options) {
+            val chip = TextView(ctx).apply {
+                text = label
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                setOnTouchListener(DragTouch(
+                    onTap = { selectCamera(id) },
+                    onLongPress = {},
+                    onDrag = { _, _ -> },
+                    dragAllowed = { false }
+                ))
+            }
+            cameraChips.add(id to chip)
+            chips.addView(chip, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(6) })
+        }
+        styleCameraChips()
+        root.addView(chips, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.START
+        ).apply { setMargins(dp(8), dp(8), dp(52), 0) })
 
         val handle = TextView(ctx).apply {
             text = "⤡"
@@ -365,15 +404,96 @@ class ObdOverlay(
             }
         }
         val target = cameraSurface ?: return // started again once the view has its surface
-        val controller = camera ?: UsbCameraController(container?.context ?: return) { setCameraStatus(it) }
-        camera = controller
-        controller.start(target)
+        val texture = cameraTexture ?: return
+        val ctx = container?.context ?: return
+        stopCamera()
+        if (cameraChoice == CAM_USB) {
+            val controller = UsbCameraController(ctx) { setCameraStatus(it) }
+            camera = controller
+            controller.start(target)
+        } else {
+            val controller = InternalCameraController(ctx, cameraChoice) { setCameraStatus(it) }
+            internalCamera = controller
+            controller.start(texture, target)
+        }
     }
 
     private fun stopCamera() {
         camera?.stop()
         camera = null
-        setCameraStatus("Conecte a câmera USB pelo adaptador OTG.")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            (internalCamera as? InternalCameraController)?.stop()
+        }
+        internalCamera = null
+        setCameraStatus(
+            if (cameraChoice == CAM_USB) "Conecte a câmera USB pelo adaptador OTG." else "Abrindo câmera do tablet…"
+        )
+    }
+
+    private fun selectCamera(id: String) {
+        if (id == cameraChoice) return
+        cameraChoice = id
+        prefs.edit().putString(KEY_CAM_SOURCE, id).apply()
+        styleCameraChips()
+        AppLog.i("ObdOverlay: camera source $id")
+        if (cameraOpen) startCamera()
+    }
+
+    private fun styleCameraChips() {
+        for ((id, chip) in cameraChips) {
+            val on = id == cameraChoice
+            chip.setTextColor(if (on) COLOR_ON_ACCENT else Color.WHITE)
+            chip.background = roundRect(if (on) COLOR_ACCENT else Color.parseColor("#99000000"), dp(14).toFloat())
+        }
+    }
+
+    // ---- OBD2 data source ----
+
+    /** Uses the paired ELM327 adapter when there is one (and Bluetooth access), else demo numbers. */
+    private fun startSource() {
+        source.stop()
+        val device = if (hasBluetoothPermission()) Elm327DataSource.findPaired() else null
+        source = if (device != null) {
+            Elm327DataSource(device).also { elm ->
+                elm.onState = { st -> showState(st) }
+            }
+        } else {
+            DemoObdDataSource()
+        }
+        if (source.isDemo) setChip("DEMO", COLOR_ACCENT) else setChip("CONECTANDO", COLOR_WAIT)
+        AppLog.i("ObdOverlay: source ${if (device != null) "ELM327" else "demo"}")
+        source.start { reading -> show(reading) }
+    }
+
+    private fun hasBluetoothPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < 31) return true
+        return activity?.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+    /** Asks for Bluetooth access (Android 12+) the first time the panel opens in demo mode. */
+    private fun requestBluetoothIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 31 && !hasBluetoothPermission()) {
+            activity?.requestPermissions(
+                arrayOf(Manifest.permission.BLUETOOTH_CONNECT), BLUETOOTH_PERMISSION_REQUEST
+            )
+        }
+    }
+
+    private fun showState(state: Elm327DataSource.State) {
+        when (state) {
+            Elm327DataSource.State.CONNECTING -> setChip("CONECTANDO", COLOR_WAIT)
+            Elm327DataSource.State.LIVE -> setChip("AO VIVO", COLOR_LIVE)
+            Elm327DataSource.State.NO_CAR -> setChip("LIGUE A IGNIÇÃO", COLOR_WAIT)
+            Elm327DataSource.State.LOST -> setChip("RECONECTANDO", COLOR_ALERT)
+        }
+    }
+
+    private fun setChip(text: String, color: Int) {
+        val chip = demoChip ?: return
+        chip.text = text
+        chip.background = roundRect(color, dp(10).toFloat())
+        chip.visibility = View.VISIBLE
     }
 
     private fun setCameraStatus(text: String?) {
@@ -411,7 +531,13 @@ class ObdOverlay(
             setTypeface(null, Typeface.BOLD)
             setPadding(dp(8), dp(2), dp(8), dp(2))
             background = roundRect(COLOR_ACCENT, dp(10).toFloat())
-            visibility = if (source.isDemo) View.VISIBLE else View.GONE
+            // A tap looks for the adapter again, e.g. after pairing it.
+            setOnTouchListener(DragTouch(
+                onTap = { requestBluetoothIfNeeded(); startSource() },
+                onLongPress = {},
+                onDrag = { _, _ -> },
+                dragAllowed = { false }
+            ))
         }
         demoChip = chip
         header.addView(chip)
@@ -560,6 +686,10 @@ class ObdOverlay(
         }
         panelOpen = !panelOpen
         prefs.edit().putBoolean(KEY_OPEN, panelOpen).apply()
+        if (panelOpen && source.isDemo) {
+            requestBluetoothIfNeeded()
+            startSource()
+        }
         refreshVisibility()
     }
 
@@ -772,6 +902,9 @@ class ObdOverlay(
         private const val KEY_CAM_W = "cam_w"
         private const val KEY_CAM_H = "cam_h"
         const val CAMERA_PERMISSION_REQUEST = 4711
+        const val BLUETOOTH_PERMISSION_REQUEST = 4712
+        private const val KEY_CAM_SOURCE = "cam_source"
+        private const val CAM_USB = "usb"
 
         private const val BUTTON_DP = 48
         private const val BUTTON_GAP_DP = 8
@@ -788,5 +921,8 @@ class ObdOverlay(
         private val COLOR_ACCENT = Color.parseColor("#A78BFA")
         private val COLOR_LABEL = Color.parseColor("#B3FFFFFF")
         private val COLOR_ALERT = Color.parseColor("#E6DC2626")
+        private val COLOR_LIVE = Color.parseColor("#97C459")
+        private val COLOR_WAIT = Color.parseColor("#FAC775")
+        private val COLOR_ON_ACCENT = Color.parseColor("#26215C")
     }
 }
